@@ -1,5 +1,5 @@
 /* Cronometro officina – Mondo Metalli
- * Web app (PWA) in JavaScript puro. Versione 1.1.0
+ * Web app (PWA) in JavaScript puro. Versione 1.1.1
  *
  * Principi:
  * - il tempo si calcola SEMPRE dai timestamp degli eventi (Date.now()), mai contando i tick;
@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const VERSIONE = '1.1.0';
+const VERSIONE = '1.1.1';
 const BLOCCO_INVIO = 20;            // misure per chiamata
 const RIPROVA_MS = 60 * 1000;       // nuovo tentativo se la coda non è vuota
 const TIMEOUT_MS = 30 * 1000;
@@ -1095,7 +1095,7 @@ VISTE.controllo = vista => {
       <select id="k-persone">${[1, 2, 3, 4, 5].map(n => `<option${n === personeIniziali ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
 
     <h2>Dati della misura</h2>
-    ${campi.map(f => campoParam('k-' + f.chiave, f.etichetta, f.opzioni, f.valore, f)).join('')}
+    ${campi.map(f => campoParam('kf-' + f.chiave, f.etichetta, f.opzioni, f.valore, f)).join('')}
     ${commessa ? `<label class="campo"><span>Op. ciclo (facoltativo, es. 010)</span><input id="k-ciclo" inputmode="numeric" value="${esc(m.opCiclo || '')}"></label>` : ''}
     <label class="campo"><span>Note</span><textarea id="k-note">${esc(m.note || '')}</textarea></label>
 
@@ -1113,7 +1113,9 @@ VISTE.controllo = vista => {
   $('#k-persone').onchange = () => { personeAMano = true; };
   attivaChips('k-op', scelti => { if (!personeAMano && scelti.length) $('#k-persone').value = String(Math.min(scelti.length, 5)); });
 
-  const quantita = () => aNumero(valore('k-quantita') || valore(`k-${(campi.find(f => f.ruolo === 'quantita') || {}).chiave}`));
+  // I campi da compilare hanno il prefisso "kf-", diverso da quello degli altri elementi ("k-"):
+  // così un campo (es. "unita" dei provini) non può avere lo stesso id di un riquadro (k-unita)
+  const quantita = () => aNumero(valore('kf-' + (campi.find(f => f.ruolo === 'quantita') || {}).chiave));
   const aggiorna = () => {
     const q = quantita();
     const u = $('#k-unita');
@@ -1129,7 +1131,7 @@ VISTE.controllo = vista => {
   });
   // Evidenzia i campi dei provini cambiati rispetto al foglio
   campi.filter(f => f.originale !== undefined).forEach(f => {
-    const el = document.getElementById('k-' + f.chiave);
+    const el = document.getElementById('kf-' + f.chiave);
     const segna = () => el.classList.toggle('modificato', el.value.trim() !== String(f.originale).trim());
     el.addEventListener('input', segna);
     el.addEventListener('change', segna);
@@ -1138,10 +1140,10 @@ VISTE.controllo = vista => {
 
   const salva = dopo => {
     // Controllo dei campi obbligatori
-    const mancanti = campi.filter(f => f.obbligatorio && !valore('k-' + f.chiave));
+    const mancanti = campi.filter(f => f.obbligatorio && !valore('kf-' + f.chiave));
     const operatoriScelti = leggiOperatori('k-op');
     vista.querySelectorAll('.mancante').forEach(el => el.classList.remove('mancante'));
-    mancanti.forEach(f => document.getElementById('k-' + f.chiave).classList.add('mancante'));
+    mancanti.forEach(f => document.getElementById('kf-' + f.chiave).classList.add('mancante'));
     if (!operatoriScelti.length) $('#k-op').classList.add('mancante');
     if (mancanti.length || !operatoriScelti.length) {
       tocco(true);
@@ -1151,7 +1153,7 @@ VISTE.controllo = vista => {
     }
     tocco();
     const valori = {};
-    campi.forEach(f => { valori[f.nome] = f.ruolo === 'sezione' ? normalizzaSezione(valore('k-' + f.chiave)) : valore('k-' + f.chiave); });
+    campi.forEach(f => { valori[f.nome] = f.ruolo === 'sezione' ? normalizzaSezione(valore('kf-' + f.chiave)) : valore('kf-' + f.chiave); });
     const persone = parseInt($('#k-persone').value, 10) || operatoriScelti.length;
     const opCiclo = valore('k-ciclo');
     const misura = costruisciMisura(c, r, s, campi, valori, {
@@ -1381,6 +1383,11 @@ VISTE.impostazioni = vista => {
 // ---------------------------------------------------------------------------
 // Avvio
 // ---------------------------------------------------------------------------
+
+// Un errore imprevisto non deve passare in silenzio (es. un Salva che non salva)
+const segnalaErrore = testo => avviso(`Errore dell'app: ${testo}. Se stavi salvando, controlla la Coda e non premere Scarta.`, 10000);
+window.addEventListener('error', e => { if (e.message) segnalaErrore(e.message); });
+window.addEventListener('unhandledrejection', e => segnalaErrore((e.reason && e.reason.message) || String(e.reason)));
 
 $('#btn-home').onclick = () => { tocco(); vai('home'); };
 $('#btn-sync').onclick = () => { tocco(); vai('coda'); };

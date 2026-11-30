@@ -1,6 +1,6 @@
 /* Service worker: tiene in memoria i file dell'app per aprirla anche senza rete.
  * A ogni nuova versione dell'app cambiare il numero qui sotto, così il telefono scarica i file nuovi. */
-const CACHE = 'cronometro-officina-v1.1.0';
+const CACHE = 'cronometro-officina-v1.1.1';
 const FILE = [
   './',
   './index.html',
@@ -14,7 +14,10 @@ const FILE = [
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILE)).then(() => self.skipWaiting()));
+  // cache: 'reload' = sempre dal server. Senza, il browser può ridare un app.js vecchio dalla sua
+  // memoria temporanea e la versione nuova non arriva sul telefono.
+  const richieste = FILE.map(f => new Request(f, { cache: 'reload' }));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(richieste)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -31,7 +34,8 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
   e.respondWith(
     caches.match(req, { ignoreSearch: true }).then(inCache => {
-      const daRete = fetch(req).then(r => {
+      // 'no-cache' = chiede sempre al server se il file è cambiato
+      const daRete = fetch(req.url, { cache: 'no-cache' }).then(r => {
         if (r && r.ok) {
           const copia = r.clone();
           caches.open(CACHE).then(c => c.put(req, copia));
