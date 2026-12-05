@@ -1,5 +1,5 @@
 /* Cronometro officina – Mondo Metalli
- * Web app (PWA) in JavaScript puro. Versione 1.1.1
+ * Web app (PWA) in JavaScript puro. Versione 1.2.0
  *
  * Principi:
  * - il tempo si calcola SEMPRE dai timestamp degli eventi (Date.now()), mai contando i tick;
@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const VERSIONE = '1.1.1';
+const VERSIONE = '1.2.0';
 const BLOCCO_INVIO = 20;            // misure per chiamata
 const RIPROVA_MS = 60 * 1000;       // nuovo tentativo se la coda non è vuota
 const TIMEOUT_MS = 30 * 1000;
@@ -28,6 +28,7 @@ const K = {
   commesse: 'co_commesse',
   contatori: 'co_contatori',
   ultimi: 'co_ultimi_valori',
+  erroriCoda: 'co_errori_coda',
   avvisoWake: 'co_avviso_wakelock'
 };
 
@@ -342,11 +343,13 @@ async function chiamaScript(params, corpo) {
     } catch (e) {
       throw new Error('Risposta non valida dallo script: controlla l\'indirizzo /exec e che l\'accesso sia "Chiunque"');
     }
-    if (!dati.ok) throw new Error(dati.errore || 'Errore sconosciuto dallo script');
+    if (!dati.ok) throw new Error('il foglio ha risposto con errore: ' + (dati.errore || 'sconosciuto'));
     return dati;
   } catch (e) {
-    if (e.name === 'AbortError') throw new Error('Nessuna risposta dallo script (tempo scaduto)');
-    if (e instanceof TypeError) throw new Error('Rete non disponibile o indirizzo errato');
+    if (e.name === 'AbortError') throw new Error('niente risposta dal foglio (tempo scaduto)');
+    if (e instanceof TypeError) {
+      throw new Error(navigator.onLine === false ? 'niente rete (telefono offline)' : 'niente rete o indirizzo dello script errato');
+    }
     throw e;
   } finally {
     clearTimeout(timer);
@@ -399,37 +402,111 @@ function statoProvino(p) {
 
 let invioInCorso = null;
 let ultimoErrore = '';
+/** Ultimo errore ricevuto per ogni misura in coda: {id: motivo}. */
+const erroriCoda = () => leggi(K.erroriCoda, {});
 
+/**
+ * Invia tutta la coda a blocchi. Risolve con
+ * {inviate: {id: ripetizione}, rifiutate: {id: motivo}, errore: ''}.
+ * Le misure rifiutate dal foglio restano in coda con il loro motivo: non si buttano mai.
+ */
 function sincronizza() {
   if (invioInCorso) return invioInCorso;
-  if (!coda().length) { aggiornaBarra(); return Promise.resolve(); }
+  if (!coda().length) { aggiornaBarra(); return Promise.resolve({ inviate: {}, rifiutate: {}, errore: '' }); }
   invioInCorso = (async () => {
     await null; // il blocco finally deve girare dopo l'assegnazione di invioInCorso
+    const esito = { inviate: {}, rifiutate: {}, errore: '' };
+    const errori = erroriCoda();
+    const ids = coda().map(m => m.id);
     try {
-      while (coda().length) {
-        const blocco = coda().slice(0, BLOCCO_INVIO);
+      // Si scorre tutta la coda: una misura rifiutata in testa non blocca quelle dietro
+      for (let i = 0; i < ids.length; i += BLOCCO_INVIO) {
+        const gruppo = new Set(ids.slice(i, i + BLOCCO_INVIO));
+        const blocco = coda().filter(m => gruppo.has(m.id));
+        if (!blocco.length) continue;
         const dati = await chiamaScript(null, { misure: blocco });
         const accettati = new Set(dati.accettati || []);
-        if (!accettati.size) throw new Error('Lo script non ha accettato le misure');
+        const rifiutati = dati.rifiutati || [];
+        if (!accettati.size && !rifiutati.length) throw new Error('il foglio non ha confermato le misure');
+        rifiutati.forEach(x => { errori[x.id] = 'rifiutata dal foglio: ' + x.motivo; esito.rifiutate[x.id] = x.motivo; });
+        const rip = dati.ripetizioni || {}; // dalla 1.2 la ripetizione la decide il foglio
         const ora = Date.now();
         const inviate = leggi(K.inviate, []);
         blocco.filter(m => accettati.has(m.id)).forEach(m => {
-          inviate.push({ id: m.id, tipo: m.tipo, riferimento: m.riferimento, ts: ora });
+          const ripetizione = rip[m.id] || m.ripetizione;
+          inviate.push({ id: m.id, tipo: m.tipo, riferimento: m.riferimento, ts: ora, ripetizione });
+          esito.inviate[m.id] = ripetizione;
+          delete errori[m.id];
         });
         scrivi(K.inviate, inviate.slice(-2000));
         scrivi(K.coda, coda().filter(m => !accettati.has(m.id)));
       }
-      ultimoErrore = '';
+      ultimoErrore = Object.keys(esito.rifiutate).length ? 'alcune misure sono state rifiutate dal foglio (motivo nella Coda)' : '';
     } catch (e) {
       ultimoErrore = e.message;
+      esito.errore = e.message;
+      coda().forEach(m => { if (!esito.rifiutate[m.id]) errori[m.id] = e.message; });
     } finally {
+      const rimaste = new Set(coda().map(m => m.id));
+      Object.keys(errori).forEach(id => { if (!rimaste.has(id)) delete errori[id]; });
+      scrivi(K.erroriCoda, errori);
       invioInCorso = null;
       aggiornaBarra();
-      if (vistaCorrente.nome === 'coda' || (vistaCorrente.nome === 'home' && !cronoAttivo())) mostra(vistaCorrente, true);
+      if (vistaCorrente.nome === 'coda' || vistaCorrente.nome === 'home') mostra(vistaCorrente, true);
     }
+    return esito;
   })();
   aggiornaBarra();
   return invioInCorso;
+}
+
+/**
+ * Dopo Salva: prova a inviare e dice SEMPRE com'è andata, in modo che non si possa non vedere.
+ * Verde "Inviata ✓" oppure arancione "Non inviata – resta in coda" con il motivo.
+ */
+async function inviaConEsito(id, descrizione) {
+  mostraEsito('invio', `Invio di ${descrizione}…`);
+  if (invioInCorso) { try { await invioInCorso; } catch (e) { /* si riprova sotto */ } }
+  let esito;
+  try { esito = await sincronizza(); } catch (e) { esito = { inviate: {}, rifiutate: {}, errore: e.message }; }
+  if (esito.inviate[id] !== undefined) {
+    mostraEsito('ok', `Inviata ✓  ${descrizione}, ripetizione ${esito.inviate[id]}`);
+  } else if (!coda().some(m => m.id === id)) {
+    mostraEsito('ok', `Inviata ✓  ${descrizione}`);
+  } else {
+    const motivo = esito.rifiutate[id] ? 'il foglio l\'ha rifiutata: ' + esito.rifiutate[id] : (esito.errore || erroriCoda()[id] || 'sconosciuto');
+    mostraEsito('ko', `Non inviata – resta in coda\n${descrizione}\nMotivo: ${motivo}`);
+  }
+}
+
+let timerEsito = null;
+function mostraEsito(tipo, testo) {
+  let el = document.getElementById('esito');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'esito';
+    el.setAttribute('role', 'alert');
+    document.body.appendChild(el);
+  }
+  clearTimeout(timerEsito);
+  el.className = 'esito ' + tipo;
+  el.innerHTML = `<div class="esito-testo">${esc(testo).replace(/\n/g, '<br>')}</div>` +
+    (tipo === 'ko' ? '<div class="esito-azioni"><button class="btn" data-a="coda">Apri la Coda</button><button class="btn" data-a="ok">OK, ho visto</button></div>' : '');
+  el.onclick = e => {
+    const a = e.target.dataset && e.target.dataset.a;
+    if (tipo === 'ko' && !a) return; // l'avviso arancione si chiude solo con un pulsante
+    el.className = 'esito nascosto';
+    if (a === 'coda') vai('coda');
+  };
+  if (tipo === 'ok') { tocco(); timerEsito = setTimeout(() => { el.className = 'esito nascosto'; }, 5000); }
+  if (tipo === 'ko') tocco(true);
+}
+
+/** Pulsante "In coda: N", sempre visibile in Home quando c'è qualcosa da inviare. */
+function bottoneCoda() {
+  const n = coda().length;
+  if (!n) return '';
+  return `<button class="btn in-coda" id="b-in-coda">In coda: ${n}<small>${esc(ultimoErrore || (invioInCorso ? 'invio in corso…' : 'in attesa di invio'))} · tocca per aprire</small></button>`;
 }
 
 function aggiornaBarra() {
@@ -447,11 +524,29 @@ function lavorazioniMisura(m) {
   if (m.modalita === 'fasi' && m.fasi_s) return m.fasi_s;
   return null;
 }
+const COLONNE_FISSE = ['Attrezzaggio', 'Lavoro', 'Movimentazione', 'Controllo', 'Attesa'];
+/** Colonna fissa di una lavorazione: nome uguale, o che inizia col nome della colonna ("Attesa macchina" → Attesa). */
+function colonnaDi(nomeLav) {
+  const n = String(nomeLav).trim().toLowerCase();
+  return COLONNE_FISSE.find(c => n === c.toLowerCase() || n.startsWith(c.toLowerCase() + ' ')) || null;
+}
+/** Stessa regola dello script: ogni secondo in una colonna sola, somma delle colonne fisse ≤ netto. */
 function colonnaFissa(m, nome) {
   const lav = lavorazioniMisura(m);
   if (!lav) return '';
-  if (nome === 'Lavoro' && m.principale && m.lavorazioni_s) return lav[m.principale] || 0;
-  return lav[nome] || 0;
+  if (!m.lavorazioni_s) return lav[nome] || 0; // misure 1.0 (fasi)
+  let somma = 0;
+  let principaleAltrove = false;
+  Object.keys(lav).forEach(k => {
+    let col = colonnaDi(k);
+    if (k === m.principale) {
+      if (col && col !== 'Lavoro') principaleAltrove = true;
+      else col = 'Lavoro';
+    }
+    if (col === nome) somma += Number(lav[k]) || 0;
+  });
+  if (nome === 'Lavoro' && principaleAltrove && !somma) return '';
+  return r1(somma);
 }
 const COLONNE_CSV = [
   ['ID misura', m => m.id], ['Ricevuto il', () => ''], ['Inizio', m => m.inizio], ['Fine', m => m.fine],
@@ -519,6 +614,9 @@ async function gestisciSchermo() {
 // ---------------------------------------------------------------------------
 
 let vistaCorrente = { nome: 'home', param: null };
+// "focusin" non ha una proprietà on…: un solo ascoltatore, la schermata decide cosa fare
+let alFocus = null;
+document.addEventListener('focusin', e => { if (alFocus && e.target.closest && e.target.closest('#vista')) alFocus(e); });
 const VISTE_CON_CRONO = ['cronometro', 'controllo', 'coda', 'impostazioni'];
 
 function vai(nome, param, sostituisci) {
@@ -536,6 +634,9 @@ function mostra(stato, silenzioso) {
   if (cronoAttivo() && !VISTE_CON_CRONO.includes(nome)) nome = 'home';
   vistaCorrente = { nome, param };
   const vista = $('#vista');
+  // I gestori "delegati" valgono solo per la schermata che li imposta
+  vista.onclick = vista.oninput = vista.onchange = null;
+  alFocus = null;
   const scrollPrima = silenzioso ? window.scrollY : 0;
   (VISTE[nome] || VISTE.home)(vista, param);
   window.scrollTo(0, scrollPrima);
@@ -573,13 +674,22 @@ document.addEventListener('change', e => {
 // Pezzi di interfaccia
 // ---------------------------------------------------------------------------
 
-/** Campo di un parametro: menu se ci sono opzioni A|B|C, tastierino se "#", testo altrimenti. */
+/** Opzioni "[righe]" nel Catalogo = elenco ripetibile tipo + quantità (es. composizione di un nest). */
+const OPZIONE_RIGHE = '[righe]';
+const eRighe = opzioni => String(opzioni || '').trim().toLowerCase() === OPZIONE_RIGHE;
+
+/**
+ * Campo di un parametro: menu se ci sono opzioni A|B|C, tastierino se "#", righe ripetibili se "[righe]",
+ * testo altrimenti. extra.copiato = valore copiato dalla misura precedente (sfondo giallo finché non si tocca);
+ * extra.senzaAltro = menu chiuso, senza testo libero (es. Reparto).
+ */
 function campoParam(id, etichetta, opzioni, valore, extra) {
   const opz = String(opzioni || '').trim();
   const v = valore === null || valore === undefined ? '' : String(valore);
   const x = extra || {};
-  const attr = `id="${id}"${x.ruolo ? ` data-ruolo="${x.ruolo}"` : ''}${x.obbligatorio ? ' data-obbligatorio="1"' : ''}`;
+  const attr = `id="${id}"${x.ruolo ? ` data-ruolo="${x.ruolo}"` : ''}${x.obbligatorio ? ' data-obbligatorio="1"' : ''}${x.copiato && v ? ' class="copiato"' : ''}`;
   const titolo = `<span>${esc(etichetta)}${x.obbligatorio ? ' <b class="obbl">*</b>' : ''}${x.suggerimento ? `<br><i>${esc(x.suggerimento)}</i>` : ''}</span>`;
+  if (eRighe(opz)) return campoRighe(id, titolo, v, x);
   if (opz && opz !== '#') {
     let lista = opz.split('|').map(s => s.trim()).filter(Boolean);
     const haAltro = lista.some(o => o.toLowerCase() === 'altro');
@@ -588,12 +698,62 @@ function campoParam(id, etichetta, opzioni, valore, extra) {
     return `<label class="campo">${titolo}
       <select ${attr} data-prec="${esc(v)}"><option value=""></option>
       ${lista.map(o => `<option${o === v ? ' selected' : ''}>${esc(o)}</option>`).join('')}
-      <option value="__altro">✎ ${haAltro ? 'altro' : 'Altro…'}</option></select></label>`;
+      ${x.senzaAltro ? '' : `<option value="__altro">✎ ${haAltro ? 'altro' : 'Altro…'}</option>`}</select></label>`;
   }
   return `<label class="campo">${titolo}
     <input ${attr} value="${esc(v)}" autocomplete="off"${opz === '#' ? ' inputmode="decimal"' : ''}></label>`;
 }
-const valore = id => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+
+/** "piedi:22, piastrine:134" ↔ [{tipo:'piedi', q:'22'}, …] */
+function leggiRighe(testo) {
+  return String(testo || '').split(',').map(t => t.trim()).filter(Boolean).map(t => {
+    const i = t.lastIndexOf(':');
+    return i < 0 ? { tipo: t, q: '' } : { tipo: t.slice(0, i).trim(), q: t.slice(i + 1).trim() };
+  });
+}
+const rigaComposizione = r => `
+  <div class="riga-comp">
+    <input class="rc-tipo" placeholder="tipo pezzo" value="${esc(r.tipo)}" autocomplete="off">
+    <input class="rc-q" placeholder="q.tà" inputmode="numeric" value="${esc(r.q)}">
+    <button type="button" class="rc-via" aria-label="Togli questa riga">✕</button>
+  </div>`;
+function campoRighe(id, titolo, v, x) {
+  const righe = leggiRighe(v);
+  if (!righe.length) righe.push({ tipo: '', q: '' });
+  return `<div class="campo righe${x.copiato && v ? ' copiato' : ''}" id="${id}" data-righe="1"${x.obbligatorio ? ' data-obbligatorio="1"' : ''}>
+    ${titolo}<span class="piccolo">Una riga per tipo di pezzo: nome e quantità.</span>
+    <div class="righe-elenco">${righe.map(rigaComposizione).join('')}</div>
+    <button type="button" class="btn rc-piu">+ altro pezzo</button>
+  </div>`;
+}
+
+/** Valore di un campo per id: funziona per input, menu e righe ripetibili; '' se non è un campo. */
+const valore = id => {
+  const el = document.getElementById(id);
+  if (!el) return '';
+  if (el.dataset && el.dataset.righe) {
+    return [...el.querySelectorAll('.riga-comp')].map(r => {
+      const tipo = r.querySelector('.rc-tipo').value.trim().replace(/[,:]/g, ' ');
+      const q = r.querySelector('.rc-q').value.trim();
+      return tipo || q ? `${tipo}:${q}` : '';
+    }).filter(Boolean).join(', ');
+  }
+  return typeof el.value === 'string' ? el.value.trim() : '';
+};
+
+/**
+ * Quantità da una composizione a righe: somma delle quantità × il parametro "N. …" (es. N. lamiere) se c'è.
+ * leggiValore(campo) restituisce il valore del campo.
+ */
+function quantitaDaRighe(campi, leggiValore) {
+  const fr = campi.find(f => f.ruolo === 'righe');
+  if (!fr) return { totale: '', somma: 0, per: 1 };
+  const somma = leggiRighe(leggiValore(fr)).reduce((a, r) => a + (Number(String(r.q).replace(',', '.')) || 0), 0);
+  const fn = campi.find(f => /^n\.\s/i.test(f.nome));
+  const n = fn ? aNumero(leggiValore(fn)) : 1;
+  const per = typeof n === 'number' && n > 0 ? n : 1;
+  return { totale: somma ? r1(somma * per) : '', somma, per, nomePer: fn ? fn.nome : '' };
+}
 
 /** Pulsanti a scelta multipla per gli operatori. */
 function sceltaOperatori(id, scelti) {
@@ -672,12 +832,16 @@ VISTE.home = vista => {
         <span class="banner-riga">${daControllare ? '<span class="punto fermo"></span>' : indicatore(r)} ${esc(stato)}</span>
         <span class="banner-titolo">${esc(c.meta.titolo)}</span>
         <span class="banner-torna">${daControllare ? 'Vai al controllo ›' : 'Torna al cronometro ›'}</span>
-      </button>`;
+      </button>
+      <div class="spazio"></div>
+      ${bottoneCoda()}`;
     $('#torna').onclick = () => { tocco(); vai(daControllare ? 'controllo' : 'cronometro'); };
+    if ($('#b-in-coda')) $('#b-in-coda').onclick = () => { tocco(); vai('coda'); };
     return;
   }
   const n = coda().length;
   vista.innerHTML = `
+    ${bottoneCoda()}
     <div class="campo"><span class="piccolo">Operatori osservati</span>${sceltaOperatori('h-op', imp().operatori)}</div>
     <div class="colonna">
       <button class="btn blu grande" id="b-provini">Provini</button>
@@ -698,6 +862,7 @@ VISTE.home = vista => {
     <button class="btn" id="b-imp">⚙ Impostazioni</button>
     <p class="piccolo centro">Versione ${VERSIONE}</p>`;
   attivaChips('h-op', scelti => { const x = imp(); x.operatori = scelti; scrivi(K.impostazioni, x); });
+  if ($('#b-in-coda')) $('#b-in-coda').onclick = () => { tocco(); vai('coda'); };
   $('#b-provini').onclick = () => { tocco(); vai('provini'); };
   $('#b-commessa').onclick = () => { tocco(); vai('commessa'); };
   $('#b-libera').onclick = () => { tocco(); vai('libera'); };
@@ -1028,21 +1193,28 @@ function campiControllo(c, r) {
   // In serie il numero di giri va nel parametro "N. …" (es. N. punti: un giro = un punto), altrimenti in Pezzi
   const contaGiri = parametri.find(p => /^n\.\s/i.test(p.nome)) || parametri.find(p => ruoloParametro(p.nome) === 'quantita');
   parametri.forEach((p, i) => {
-    const ruolo = ruoloParametro(p.nome);
+    const ruolo = eRighe(p.opzioni) ? 'righe' : ruoloParametro(p.nome);
     if (ruolo === 'salta') return;
     let opzioni = p.opzioni;
-    if (ruolo === 'reparto' && reparti.length) opzioni = reparti.join('|'); // reparto solo dall'elenco unico
+    const repartoChiuso = ruolo === 'reparto' && reparti.length > 0;
+    if (repartoChiuso) opzioni = reparti.join('|'); // reparto solo dall'elenco unico, niente testo libero
     let v = precedenti[p.nome] !== undefined ? precedenti[p.nome] : '';
-    if (p === contaGiri && serie && r.giri.length) v = r.giri.length;
+    // Copiato dalla misura precedente: si evidenzia finché l'operatore non lo tocca o conferma
+    let copiato = v !== '' && v !== null;
+    if (p === contaGiri && serie && r.giri.length) { v = r.giri.length; copiato = false; }
+    if (repartoChiuso && v && !reparti.includes(v)) v = ''; // valore scritto a mano in passato: si sceglie di nuovo
     campi.push({
       chiave: 'par' + i, nome: p.nome, etichetta: p.nome, ruolo, opzioni, valore: v, obbligatorio: !!p.obbligatorio,
+      copiato, senzaAltro: repartoChiuso,
       suggerimento: ruolo === 'sezione' && p.nome.toLowerCase().startsWith('sezione') ? SUGGERIMENTO_SEZIONE : ''
     });
   });
-  if (!campi.some(x => x.ruolo === 'quantita')) {
+  // Campo Quantità generico solo se il Catalogo non ha né "Pezzi" né una composizione a righe
+  if (!campi.some(x => x.ruolo === 'quantita' || x.ruolo === 'righe')) {
     let v = precedenti['Quantità'] !== undefined ? precedenti['Quantità'] : '';
-    if (serie && r.giri.length) v = r.giri.length;
-    campi.push({ chiave: 'quantita', nome: 'Quantità', etichetta: `Quantità${m.unita ? ' (' + m.unita + ')' : ''}`, ruolo: 'quantita', opzioni: '#', valore: v });
+    let copiato = v !== '';
+    if (serie && r.giri.length) { v = r.giri.length; copiato = false; }
+    campi.push({ chiave: 'quantita', nome: 'Quantità', etichetta: `Quantità${m.unita ? ' (' + m.unita + ')' : ''}`, ruolo: 'quantita', opzioni: '#', valore: v, copiato });
   }
   return campi;
 }
@@ -1095,7 +1267,11 @@ VISTE.controllo = vista => {
       <select id="k-persone">${[1, 2, 3, 4, 5].map(n => `<option${n === personeIniziali ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
 
     <h2>Dati della misura</h2>
+    ${campi.some(f => f.copiato && f.valore !== '') ? `<div class="avviso-copiati" id="k-copiati">
+      <span>In <b>giallo</b> i valori copiati dalla misura precedente: controllali.</span>
+      <button type="button" class="btn" id="k-conferma-copiati">✓ Sono giusti</button></div>` : ''}
     ${campi.map(f => campoParam('kf-' + f.chiave, f.etichetta, f.opzioni, f.valore, f)).join('')}
+    ${campi.some(f => f.ruolo === 'righe') ? '<div class="scheda" id="k-totale"></div>' : ''}
     ${commessa ? `<label class="campo"><span>Op. ciclo (facoltativo, es. 010)</span><input id="k-ciclo" inputmode="numeric" value="${esc(m.opCiclo || '')}"></label>` : ''}
     <label class="campo"><span>Note</span><textarea id="k-note">${esc(m.note || '')}</textarea></label>
 
@@ -1115,20 +1291,61 @@ VISTE.controllo = vista => {
 
   // I campi da compilare hanno il prefisso "kf-", diverso da quello degli altri elementi ("k-"):
   // così un campo (es. "unita" dei provini) non può avere lo stesso id di un riquadro (k-unita)
-  const quantita = () => aNumero(valore('kf-' + (campi.find(f => f.ruolo === 'quantita') || {}).chiave));
+  const leggiCampo = f => valore('kf-' + f.chiave);
+  const quantita = () => {
+    const fq = campi.find(f => f.ruolo === 'quantita');
+    return fq ? aNumero(leggiCampo(fq)) : quantitaDaRighe(campi, leggiCampo).totale;
+  };
   const aggiorna = () => {
     const q = quantita();
     const u = $('#k-unita');
     if (u) u.textContent = typeof q === 'number' && q > 0 ? numIt(s.netto / q) : '—';
+    const tot = $('#k-totale');
+    if (tot) {
+      const qr = quantitaDaRighe(campi, leggiCampo);
+      tot.innerHTML = qr.somma
+        ? `Quantità nel Registro: <b>${numIt(qr.somma).replace(',0', '')}</b>${qr.nomePer ? ` × ${esc(qr.nomePer)} <b>${qr.per}</b>` : ''} = <b>${numIt(qr.totale).replace(',0', '')} ${esc(m.unita || 'pezzi')}</b>`
+        : 'Quantità nel Registro: — (scrivi la composizione)';
+    }
     const avvisi = [];
     if (serie && !s.giri.length) avvisi.push('Nessun giro registrato: tempo medio = netto ÷ quantità' + (typeof q === 'number' && q > 0 ? ` = ${numIt(s.netto / q)} s` : ''));
     if (serie && m.tipo === 'libera' && typeof q === 'number' && q < 5) avvisi.push('Meno di 5 pezzi: vale come indicazione, non come tempo standard');
     $('#k-avvisi').innerHTML = avvisi.map(a => `<div class="evidenza">${esc(a)}</div>`).join('');
   };
-  vista.querySelectorAll('input, select').forEach(el => {
-    el.addEventListener('input', () => { aggiorna(); el.classList.remove('mancante'); });
-    el.addEventListener('change', () => { aggiorna(); el.classList.remove('mancante'); });
-  });
+  // Gestori delegati: valgono anche per le righe della composizione aggiunte dopo
+  const toccato = e => {
+    const el = e.target;
+    el.classList.remove('mancante');
+    const contenitore = el.closest('.righe');
+    if (contenitore) contenitore.classList.remove('mancante', 'copiato');
+    el.classList.remove('copiato');
+    if (!vista.querySelector('.copiato') && $('#k-copiati')) $('#k-copiati').remove();
+  };
+  vista.oninput = e => { toccato(e); aggiorna(); };
+  vista.onchange = e => { toccato(e); aggiorna(); };
+  alFocus = e => { if (e.target.matches('input, select, textarea')) toccato(e); };
+  vista.onclick = e => {
+    const piu = e.target.closest('.rc-piu');
+    const via = e.target.closest('.rc-via');
+    if (piu) {
+      tocco();
+      const elenco = piu.parentElement.querySelector('.righe-elenco');
+      elenco.insertAdjacentHTML('beforeend', rigaComposizione({ tipo: '', q: '' }));
+      elenco.lastElementChild.querySelector('.rc-tipo').focus();
+      toccato(e); aggiorna();
+    } else if (via) {
+      tocco();
+      const elenco = via.closest('.righe-elenco');
+      if (elenco.children.length > 1) via.closest('.riga-comp').remove();
+      else elenco.querySelectorAll('input').forEach(i => { i.value = ''; });
+      toccato(e); aggiorna();
+    }
+  };
+  if ($('#k-conferma-copiati')) $('#k-conferma-copiati').onclick = () => {
+    tocco();
+    vista.querySelectorAll('.copiato').forEach(el => el.classList.remove('copiato'));
+    $('#k-copiati').remove();
+  };
   // Evidenzia i campi dei provini cambiati rispetto al foglio
   campi.filter(f => f.originale !== undefined).forEach(f => {
     const el = document.getElementById('kf-' + f.chiave);
@@ -1172,8 +1389,8 @@ VISTE.controllo = vista => {
     i.operatori = operatoriScelti;
     scrivi(K.impostazioni, i);
     eliminaCrono(c.id);
-    avviso(`Misura salvata (${misura.riferimento}, ripetizione ${misura.ripetizione})`);
-    sincronizza();
+    // Esito dell'invio sempre a schermo (verde / arancione), anche se intanto si cambia schermata
+    inviaConEsito(misura.id, `${misura.riferimento} · ${misura.operazione}`);
 
     if (dopo === 'lotto') {
       // Stessa commessa e lavorazione, dati copiati, cronometro già partito su Attrezzaggio (o sulla principale)
@@ -1273,8 +1490,12 @@ function costruisciMisura(c, r, s, campi, valori, extra) {
       case 'misura': col.misura = aNumero(v); return;
       case 'unita': col.unita = v; return;
     }
-    if (v) altri.push(`${f.nome}=${v}`);
+    if (v) altri.push(`${f.nome}=${v}`); // anche la composizione: "Composizione=piedi:22, piastrine:134"
   });
+  // Composizione a righe: Quantità = somma × "N. …" (es. N. lamiere), se non c'è già un campo Pezzi
+  if (col.quantita === '' && campi.some(f => f.ruolo === 'righe')) {
+    col.quantita = quantitaDaRighe(campi, f => valori[f.nome]).totale;
+  }
   const note = [];
   if (modifiche.length) note.push('Parametri modificati: ' + modifiche.join(', '));
   if (m.modalita === 'serie' && !s.giri.length) note.push('senza giri');
@@ -1319,20 +1540,32 @@ function costruisciMisura(c, r, s, campi, valori, extra) {
 VISTE.coda = vista => {
   $('#barra-titolo').textContent = 'Coda di invio';
   const q = coda();
+  const errori = erroriCoda();
   vista.innerHTML = `
-    <h1>${q.length ? `${q.length} ${q.length === 1 ? 'misura' : 'misure'} in attesa` : 'Coda vuota: tutto inviato'}</h1>
-    ${ultimoErrore && q.length ? `<div class="evidenza">Ultimo errore: ${esc(ultimoErrore)}</div>` : ''}
+    <h1>${q.length ? `In coda: ${q.length}` : 'Coda vuota: tutto inviato ✓'}</h1>
+    ${ultimoErrore && q.length ? `<div class="evidenza">Ultimo tentativo: ${esc(ultimoErrore)}</div>` : ''}
     <div class="griglia2">
       <button class="btn blu" id="q-invia"${q.length && !invioInCorso ? '' : ' disabled'}>${invioInCorso ? 'Invio…' : 'Invia ora'}</button>
       <button class="btn" id="q-csv"${q.length ? '' : ' disabled'}>Esporta CSV</button>
     </div>
     <div class="spazio"></div>
     <div class="elenco">${q.slice().reverse().map(m => `
-      <div class="voce"><span class="desc"><b>${esc(m.riferimento)} · ${esc(m.operazione)}</b><br>
-        ${esc(m.inizio)} · ${esc(m.operatore)} · netto ${fmtSec(m.netto_s)} · rip. ${m.ripetizione}</span></div>`).join('')}
+      <div class="voce voce-coda"><span class="desc">
+        <b>${esc(m.inizio)} · ${esc(m.codice)} · ${esc(m.riferimento)}</b><br>
+        netto ${fmtSec(m.netto_s)} · ${esc(m.operatore)}
+        ${errori[m.id] ? `<br><span class="errore-coda">⚠ ${esc(errori[m.id])}</span>` : '<br><span class="piccolo">non ancora tentata</span>'}</span></div>`).join('')}
     </div>
-    <p class="piccolo">Le misure restano sul telefono finché lo script non conferma di averle scritte. Il CSV è un'uscita di emergenza: le misure esportate restano comunque in coda.</p>`;
-  $('#q-invia').onclick = () => { tocco(); sincronizza(); mostra(vistaCorrente, true); };
+    <p class="piccolo">Le misure restano sul telefono finché il foglio non conferma di averle scritte; quelle rifiutate restano qui con il motivo.
+      Il CSV è un'uscita di emergenza: le misure esportate restano comunque in coda.</p>`;
+  $('#q-invia').onclick = async () => {
+    tocco();
+    const p = sincronizza();
+    mostra(vistaCorrente, true);
+    const esito = await p;
+    const n = Object.keys(esito.inviate).length;
+    if (!coda().length) mostraEsito('ok', `Inviate ✓  tutta la coda${n ? ` (${n})` : ''}`);
+    else mostraEsito('ko', `Non inviate – restano in coda: ${coda().length}\nMotivo: ${esito.errore || 'vedi le singole misure'}`);
+  };
   $('#q-csv').onclick = () => { tocco(); esportaCsv(); };
 };
 

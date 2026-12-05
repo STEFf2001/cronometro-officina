@@ -205,6 +205,37 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--b
 .chip.scelto { background: var(--blu); border-color: #9cc3ff; color: #fff; }
 .chip.scelto::before { content: '✓ '; }
 
+/* Esito dell'invio dopo Salva: impossibile non vederlo */
+.esito {
+  position: fixed; left: 10px; right: 10px; top: calc(10px + env(safe-area-inset-top)); z-index: 70;
+  border-radius: 16px; padding: 18px 16px; font-size: 22px; font-weight: 800; text-align: center;
+  box-shadow: 0 8px 30px rgba(0,0,0,.6); border: 3px solid transparent;
+}
+.esito.invio { background: #2a3038; color: #fff; border-color: #7d8590; }
+.esito.ok { background: var(--verde); color: #fff; border-color: #8ff0b6; }
+.esito.ko { background: #b85c00; color: #fff; border-color: #ffc078; }
+.esito .esito-testo { line-height: 1.3; }
+.esito .esito-azioni { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; }
+.esito .esito-azioni .btn { font-size: 18px; min-height: 56px; background: rgba(0,0,0,.25); border-color: rgba(255,255,255,.5); color: #fff; }
+
+/* "In coda: N" in Home */
+.btn.in-coda { background: #b85c00; border-color: #ffc078; color: #fff; font-size: 24px; min-height: 76px; flex-direction: column; margin-bottom: 12px; }
+.btn.in-coda small { font-size: 15px; font-weight: 500; }
+.errore-coda { color: #ffb070; font-weight: 600; font-size: 15px; }
+
+/* Valori copiati dalla misura precedente: gialli finché non si toccano o confermano */
+.copiato, input.copiato, select.copiato { background: #4a3f05 !important; border-color: var(--giallo) !important; }
+.avviso-copiati { display: flex; gap: 10px; align-items: center; background: #2b2410; border: 2px solid var(--giallo); border-radius: 12px; padding: 10px 12px; margin: 8px 0; }
+.avviso-copiati span { flex: 1; font-size: 16px; }
+.avviso-copiati .btn { width: auto; min-height: 52px; font-size: 17px; }
+
+/* Righe ripetibili (es. composizione del nest) */
+.righe { border: 2px solid var(--bordo); border-radius: 12px; padding: 10px; }
+.righe-elenco { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+.riga-comp { display: grid; grid-template-columns: 1fr 96px 56px; gap: 8px; }
+.riga-comp .rc-via { min-height: 56px; border-radius: 12px; border: 2px solid var(--bordo); background: var(--pannello2); color: #ff9a9a; font-size: 22px; }
+.righe .rc-piu { min-height: 56px; font-size: 18px; }
+
 /* Campi obbligatori */
 .obbl { color: #ff8f8f; }
 label.campo i { font-style: normal; font-size: 14px; color: var(--giallo); }
